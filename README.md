@@ -2,6 +2,8 @@
 
 > **Carbon Footprint Calculator with AI Assistant & ML-Enhanced Recommendations**
 
+> Full product scope: see the [Product Requirements Document (PRD)](PRODUCT_REQUIREMENTS.md).
+
 A comprehensive web application that helps users calculate their carbon footprint using scientific emission factors, provides personalized AI-powered recommendations, and includes machine learning models for prediction and anomaly detection.
 
 ## ✨ Features
@@ -94,15 +96,13 @@ src/
 └── hooks/               # Custom React hooks
 ```
 
-### Backend (Node.js + Express)
+### Backend (Hybrid: Spring Boot + Node.js)
 ```
-server/
-├── index.js             # Main server file
-├── package.json         # Server dependencies
-└── ml/                  # Machine learning models
-    ├── recommender.js   # Collaborative filtering
-    ├── predictor.js     # Time series prediction
-    └── anomaly.js       # Anomaly detection
+spring-backend/          # Spring Boot service (calculate + sessions)
+  └── ...
+server/                  # Node.js AI + proxy
+  ├── index.js           # AI chat + export + proxy to Spring
+  └── package.json
 ```
 
 ## 🧠 Machine Learning Models
@@ -174,17 +174,23 @@ The application uses scientifically validated emission factors:
 # Frontend (.env)
 VITE_API_URL=http://localhost:3002
 
-# Backend (.env)
+# Node AI Service (.env)
 PORT=3002
 NODE_ENV=development
+OPENAI_API_KEY=your-openai-key
+SPRING_BASE_URL=http://localhost:8080
+AI_RATE_LIMIT=30
+
+# Spring Boot (.env or application.properties)
+# server.port=8080
 ```
 
 ### API Endpoints
 ```
-POST /api/calculate     # Calculate carbon footprint
-POST /api/chat         # AI chat assistant
-POST /api/save-session # Save user session
-GET  /api/session/:id  # Retrieve session
+POST /api/calculate     # Spring (calc + ML)
+POST /api/chat          # Node (AI)
+POST /api/save-session  # Spring (session)
+GET  /api/session/:id   # Spring (session)
 ```
 
 ## 📈 Performance
