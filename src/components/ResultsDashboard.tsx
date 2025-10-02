@@ -15,7 +15,9 @@ import {
   ArrowLeft,
   Download
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import jsPDF from "jspdf";
+import html2canvas from "html2canvas";
 import { toast } from "@/hooks/use-toast";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 
@@ -51,6 +53,7 @@ export const ResultsDashboard = ({ data, onRestart }: ResultsDashboardProps) => 
   const [actionPlan, setActionPlan] = useState<string[]>([]);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
 
   // Simplified carbon calculation (in real app, use scientific emission factors)
   const calculateEmissions = () => {
@@ -132,8 +135,8 @@ export const ResultsDashboard = ({ data, onRestart }: ResultsDashboardProps) => 
     setLoadingPlan(true);
     setActionPlanOpen(true);
     try {
-      // Use the correct backend URL with port 3002
-      const res = await fetch('http://localhost:3002/api/actionplan/sampleuser');
+      const apiBase = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3002';
+      const res = await fetch(`${apiBase}/api/actionplan/sampleuser`);
       if (!res.ok) {
         throw new Error(`HTTP error! status: ${res.status}`);
       }
@@ -174,20 +177,61 @@ export const ResultsDashboard = ({ data, onRestart }: ResultsDashboardProps) => 
   const handleDownload = async (format: 'pdf' | 'csv') => {
     setDownloading(true);
     try {
-      const res = await fetch(`http://localhost:3002/api/report/sampleuser?format=${format}`);
-      if (!res.ok) {
-        throw new Error(`HTTP error! status: ${res.status}`);
+      const apiBase = (import.meta as any).env?.VITE_API_URL;
+      if (apiBase) {
+        const res = await fetch(`${apiBase}/api/report/sampleuser?format=${format}`);
+        if (res.ok) {
+          const blob = await res.blob();
+          const url = window.URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = format === 'pdf' ? 'carbon_report.pdf' : 'carbon_report.csv';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.URL.revokeObjectURL(url);
+          toast({ title: 'Report downloaded successfully!' });
+          return;
+        }
       }
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = format === 'pdf' ? 'carbon_report.pdf' : 'carbon_report.csv';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
-      toast({ title: 'Report downloaded successfully!' });
+
+      // Fallback: client-side export
+      if (format === 'csv') {
+        const csv = [
+          'Category,Value,Emissions (kg CO2)',
+          `Transport - Car,${data.transport.carKm} km/week,${emissions.transport}`,
+          `Transport - Flights,${data.transport.flightHours} hours/year,${emissions.transport}`,
+          `Home - Electricity,${data.home.electricity} kWh/month,${emissions.home}`,
+          `Diet - Type,${data.diet.type},${emissions.diet}`,
+          `Shopping - Total,$${data.shopping.clothing + data.shopping.electronics},${emissions.shopping}`,
+          `Total Carbon Footprint,,${emissions.total}`,
+          `World Average Comparison,${comparisonPercent}%,4800 kg`
+        ].join('\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'carbon_report.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+        toast({ title: 'CSV downloaded successfully!' });
+      } else {
+        const node = resultsRef.current;
+        if (!node) throw new Error('Results section not found');
+        const canvas = await html2canvas(node, { scale: 2, useCORS: true });
+        const imgData = canvas.toDataURL('image/png');
+        const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
+        const pageWidth = pdf.internal.pageSize.getWidth();
+        const pageHeight = pdf.internal.pageSize.getHeight();
+        const imgWidth = pageWidth - 40; // margins
+        const imgHeight = (canvas.height * imgWidth) / canvas.width;
+        let y = 20;
+        pdf.addImage(imgData, 'PNG', 20, y, imgWidth, imgHeight, undefined, 'FAST');
+        pdf.save('carbon_report.pdf');
+        toast({ title: 'PDF downloaded successfully!' });
+      }
     } catch (e) {
       console.error('Download error:', e);
       toast({ 
@@ -201,7 +245,7 @@ export const ResultsDashboard = ({ data, onRestart }: ResultsDashboardProps) => 
   };
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6">
+    <div className="max-w-6xl mx-auto space-y-6" ref={resultsRef}>
       {/* Header */}
       <div className="text-center space-y-4">
         <h2 className="text-3xl font-bold">Your Carbon Footprint Results</h2>

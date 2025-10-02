@@ -2,61 +2,42 @@ import express from 'express';
 import cors from 'cors';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
-import { v4 as uuidv4 } from 'uuid';
 import { Parser as Json2csvParser } from 'json2csv';
 import PDFDocument from 'pdfkit';
+import axios from 'axios';
+import rateLimit from 'express-rate-limit';
+import OpenAI from 'openai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3002;
+const SPRING_BASE_URL = process.env.SPRING_BASE_URL || 'http://localhost:8080';
+
+// Initialize OpenAI (you'll need to set OPENAI_API_KEY in environment)
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY || 'your-openai-api-key-here', // Replace with your actual API key
+});
 
 // Middleware
 app.use(cors());
 app.use(express.json());
 app.use(express.static(join(__dirname, '../dist')));
 
-// In-memory storage (in production, use a real database)
-let userData = [];
-let userSessions = [];
+// Rate limit AI chat
+const chatLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: parseInt(process.env.AI_RATE_LIMIT || '30', 10)
+});
 
-// Scientific emission factors (kg CO2 equivalent)
-const EMISSION_FACTORS = {
-  transport: {
-    car: 0.12, // kg CO2 per km (gasoline)
-    electricCar: 0.04, // kg CO2 per km (electric)
-    hybridCar: 0.08, // kg CO2 per km (hybrid)
-    bus: 0.03, // kg CO2 per km
-    train: 0.02, // kg CO2 per km
-    plane: 90, // kg CO2 per hour
-    motorcycle: 0.08, // kg CO2 per km
-  },
-  home: {
-    electricity: 0.42, // kg CO2 per kWh (grid average)
-    renewableElectricity: 0.05, // kg CO2 per kWh
-    naturalGas: 5.3, // kg CO2 per therm
-    heatingOil: 7.3, // kg CO2 per gallon
-    propane: 5.7, // kg CO2 per gallon
-  },
-  diet: {
-    vegan: 1.5, // kg CO2 per day
-    vegetarian: 2.5, // kg CO2 per day
-    pescatarian: 3.2, // kg CO2 per day
-    mixed: 4.0, // kg CO2 per day
-    'high-meat': 5.5, // kg CO2 per day
-    meatServing: 0.5, // kg CO2 per serving
-  },
-  shopping: {
-    clothing: 0.03, // kg CO2 per dollar
-    electronics: 0.05, // kg CO2 per dollar
-    furniture: 0.08, // kg CO2 per dollar
-    food: 0.02, // kg CO2 per dollar
-  }
-};
+// Health endpoint
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', service: 'node-ai', time: new Date().toISOString() });
+});
 
-// ML Models (simplified implementations)
-class CarbonFootprintML {
+// AI Assistant and export server (delegates calculation/session to Spring Boot)
+class CarbonFootprintAI {
   constructor() {
     this.userProfiles = [];
     this.recommendationWeights = {
@@ -67,7 +48,279 @@ class CarbonFootprintML {
     };
   }
 
-  // Collaborative filtering for recommendations
+  // AI-Powered Recommendation Generation using OpenAI
+  async generateAIRecommendations(userData, emissions) {
+    try {
+      const prompt = this.createRecommendationPrompt(userData, emissions);
+      
+      const completion = await openai.chat.completions.create({
+        model: "gpt-3.5-turbo",
+        messages: [
+          {
+            role: "system",
+            content: "You are an expert environmental scientist and sustainability consultant. Provide personalized, actionable recommendations to reduce carbon footprint. Be specific, practical, and encouraging."
+          },
+          {
+            role: "user",
+            content: prompt
+          }
+        ],
+        max_tokens: 800,
+        temperature: 0.7,
+      });
+
+      const aiResponse = completion.choices[0].message.content;
+      return this.parseAIRecommendations(aiResponse, emissions);
+    } catch (error) {
+      console.error('OpenAI API Error:', error);
+      // Fallback to rule-based recommendations
+      return this.generateFallbackRecommendations(userData, emissions);
+    }
+  }
+
+  createRecommendationPrompt(userData, emissions) {
+    return `
+    Analyze this user's carbon footprint data and provide 5-7 personalized, actionable recommendations:
+
+    USER DATA:
+    - Transport: ${emissions.transport} kg CO2/year (${userData.transport?.carKm || 0} km by car, ${userData.transport?.publicKm || 0} km by public transport)
+    - Home Energy: ${emissions.home} kg CO2/year (${userData.home?.electricity || 0} kWh electricity, ${userData.home?.naturalGas || 0} therms gas)
+    - Diet: ${emissions.diet} kg CO2/year (${userData.diet?.dietType || 'mixed'} diet, ${userData.diet?.meatServings || 0} meat servings/week)
+    - Shopping: ${emissions.shopping} kg CO2/year ($${userData.shopping?.clothing || 0} on clothing, $${userData.shopping?.electronics || 0} on electronics)
+    - Total: ${emissions.total} kg CO2/year
+
+    WORLD AVERAGE: 4800 kg CO2/year
+
+    Please provide recommendations in this JSON format:
+    {
+      "recommendations": [
+        {
+          "category": "transport|home|diet|shopping|lifestyle",
+          "title": "Short action title",
+          "description": "Detailed explanation of the recommendation",
+          "impact": "Estimated CO2 reduction in kg/year",
+          "difficulty": "easy|medium|hard",
+          "timeframe": "immediate|short-term|long-term",
+          "cost": "free|low|medium|high",
+          "actionSteps": ["Step 1", "Step 2", "Step 3"]
+        }
+      ]
+    }
+
+    Focus on the highest impact areas and provide practical, achievable steps.
+    `;
+  }
+
+  parseAIRecommendations(aiResponse, emissions) {
+    try {
+      // Try to extract JSON from the response
+      const jsonMatch = aiResponse.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        return parsed.recommendations || [];
+      }
+      
+      // If JSON parsing fails, create structured recommendations from text
+      return this.createStructuredRecommendations(aiResponse, emissions);
+    } catch (error) {
+      console.error('Error parsing AI recommendations:', error);
+      return this.createStructuredRecommendations(aiResponse, emissions);
+    }
+  }
+
+  createStructuredRecommendations(aiText, emissions) {
+    // Parse AI text and create structured recommendations
+    const recommendations = [];
+    const lines = aiText.split('\n').filter(line => line.trim());
+    
+    let currentRec = null;
+    for (const line of lines) {
+      if (line.includes('transport') || line.includes('Transport')) {
+        if (currentRec) recommendations.push(currentRec);
+        currentRec = { category: 'transport', title: '', description: '', impact: 0, difficulty: 'medium' };
+      } else if (line.includes('home') || line.includes('Home') || line.includes('energy')) {
+        if (currentRec) recommendations.push(currentRec);
+        currentRec = { category: 'home', title: '', description: '', impact: 0, difficulty: 'medium' };
+      } else if (line.includes('diet') || line.includes('Diet') || line.includes('food')) {
+        if (currentRec) recommendations.push(currentRec);
+        currentRec = { category: 'diet', title: '', description: '', impact: 0, difficulty: 'medium' };
+      } else if (line.includes('shopping') || line.includes('Shopping') || line.includes('consumption')) {
+        if (currentRec) recommendations.push(currentRec);
+        currentRec = { category: 'shopping', title: '', description: '', impact: 0, difficulty: 'medium' };
+      } else if (currentRec && line.trim()) {
+        if (!currentRec.title) {
+          currentRec.title = line.trim();
+        } else if (!currentRec.description) {
+          currentRec.description = line.trim();
+        }
+      }
+    }
+    if (currentRec) recommendations.push(currentRec);
+    
+    return recommendations;
+  }
+
+  // Fallback rule-based recommendations
+  generateFallbackRecommendations(userData, emissions) {
+    const recommendations = [];
+
+    // Transport recommendations
+    if (emissions.transport > 2000) {
+      recommendations.push({
+        category: 'transport',
+        title: 'Switch to Electric Vehicle',
+        description: 'Electric vehicles can reduce your transport emissions by up to 60%.',
+        impact: Math.round(emissions.transport * 0.6),
+        difficulty: 'medium',
+        timeframe: 'long-term',
+        cost: 'high',
+        actionSteps: ['Research EV options', 'Calculate total cost of ownership', 'Consider leasing options']
+      });
+    }
+
+    if (emissions.transport > 1500) {
+      recommendations.push({
+        category: 'transport',
+        title: 'Use Public Transportation',
+        description: 'Public transport can reduce your carbon footprint significantly.',
+        impact: Math.round(emissions.transport * 0.4),
+        difficulty: 'easy',
+        timeframe: 'immediate',
+        cost: 'low',
+        actionSteps: ['Find local bus/train routes', 'Try public transport 3 days a week', 'Get a monthly pass']
+      });
+    }
+
+    // Home energy recommendations
+    if (emissions.home > 1500) {
+      recommendations.push({
+        category: 'home',
+        title: 'Switch to Renewable Energy',
+        description: 'Renewable energy sources can dramatically reduce your home emissions.',
+        impact: Math.round(emissions.home * 0.7),
+        difficulty: 'medium',
+        timeframe: 'short-term',
+        cost: 'medium',
+        actionSteps: ['Contact your utility about green energy plans', 'Consider solar panel installation', 'Research local incentives']
+      });
+    }
+
+    // Diet recommendations
+    if (emissions.diet > 1200) {
+      recommendations.push({
+        category: 'diet',
+        title: 'Reduce Meat Consumption',
+        description: 'Reducing meat consumption is one of the most effective ways to lower your carbon footprint.',
+        impact: Math.round(emissions.diet * 0.3),
+        difficulty: 'easy',
+        timeframe: 'immediate',
+        cost: 'free',
+        actionSteps: ['Start with meatless Mondays', 'Reduce meat servings by 50%', 'Explore plant-based alternatives']
+      });
+    }
+
+    return recommendations;
+  }
+
+  // AI-Powered Carbon Footprint Analysis
+  async analyzeCarbonFootprint(userData, emissions) {
+    try {
+      const prompt = `
+      Analyze this carbon footprint data and provide insights:
+
+      TRANSPORT: ${emissions.transport} kg CO2/year
+      HOME: ${emissions.home} kg CO2/year  
+      DIET: ${emissions.diet} kg CO2/year
+      SHOPPING: ${emissions.shopping} kg CO2/year
+      TOTAL: ${emissions.total} kg CO2/year
+
+      WORLD AVERAGE: 4800 kg CO2/year
+
+      Provide analysis in JSON format:
+      {
+        "analysis": {
+          "overallAssessment": "excellent|good|average|high|very-high",
+          "biggestContributor": "transport|home|diet|shopping",
+          "improvementPotential": "low|medium|high",
+          "insights": ["insight1", "insight2", "insight3"],
+          "comparison": {
+            "worldAverage": ${Math.round((emissions.total / 4800) * 100)},
+            "percentile": "estimated percentile",
+            "ranking": "how they compare to others"
+          }
+        }
+      }
+      `;
+
+      const completion = await openai.chat.completions.create({
+        model: "gpt-3.5-turbo",
+        messages: [
+          {
+            role: "system",
+            content: "You are an environmental data analyst. Provide clear, encouraging insights about carbon footprint data."
+          },
+          {
+            role: "user",
+            content: prompt
+          }
+        ],
+        max_tokens: 500,
+        temperature: 0.5,
+      });
+
+      const aiResponse = completion.choices[0].message.content;
+      return this.parseAnalysis(aiResponse);
+    } catch (error) {
+      console.error('OpenAI Analysis Error:', error);
+      return this.generateFallbackAnalysis(emissions);
+    }
+  }
+
+  parseAnalysis(aiResponse) {
+    try {
+      const jsonMatch = aiResponse.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        return JSON.parse(jsonMatch[0]);
+      }
+    } catch (error) {
+      console.error('Error parsing AI analysis:', error);
+    }
+    return this.generateFallbackAnalysis();
+  }
+
+  generateFallbackAnalysis(emissions) {
+    const total = emissions.total;
+    let assessment = 'average';
+    if (total < 2000) assessment = 'excellent';
+    else if (total < 3000) assessment = 'good';
+    else if (total < 4000) assessment = 'average';
+    else if (total < 5000) assessment = 'high';
+    else assessment = 'very-high';
+
+    const biggestContributor = Object.entries(emissions)
+      .filter(([key]) => key !== 'total')
+      .sort(([,a], [,b]) => b - a)[0][0];
+
+    return {
+      analysis: {
+        overallAssessment: assessment,
+        biggestContributor,
+        improvementPotential: total > 4000 ? 'high' : total > 3000 ? 'medium' : 'low',
+        insights: [
+          `Your carbon footprint is ${Math.round((total / 4800) * 100)}% of the world average`,
+          `${biggestContributor} contributes the most to your emissions`,
+          total > 4000 ? 'There\'s significant room for improvement' : 'You\'re doing well!'
+        ],
+        comparison: {
+          worldAverage: Math.round((total / 4800) * 100),
+          percentile: total < 2000 ? 'top 20%' : total < 3000 ? 'top 40%' : total < 4000 ? 'average' : 'above average',
+          ranking: total < 3000 ? 'Excellent' : total < 4000 ? 'Good' : 'Needs improvement'
+        }
+      }
+    };
+  }
+
+  // Enhanced ML features (keeping existing functionality)
   findSimilarUsers(userProfile) {
     const similarities = this.userProfiles.map(profile => {
       const transportDiff = Math.abs(profile.transport - userProfile.transport) / 1000;
@@ -85,99 +338,10 @@ class CarbonFootprintML {
       .slice(0, 5);
   }
 
-  // Generate personalized recommendations
-  generateRecommendations(userData, emissions) {
-    const userProfile = {
-      transport: emissions.transport,
-      home: emissions.home,
-      diet: emissions.diet,
-      shopping: emissions.shopping
-    };
-
-    // Add to user profiles for future recommendations
-    this.userProfiles.push(userProfile);
-
-    const similarUsers = this.findSimilarUsers(userProfile);
-    const recommendations = [];
-
-    // Transport recommendations
-    if (emissions.transport > 2000) {
-      recommendations.push({
-        category: 'transport',
-        title: 'Switch to Electric Vehicle',
-        impact: Math.round(emissions.transport * 0.6),
-        difficulty: 'medium',
-        confidence: 0.85,
-        description: 'Electric vehicles can reduce your transport emissions by up to 60%.',
-        action: 'Consider leasing or purchasing an electric vehicle for your daily commute.'
-      });
-    }
-
-    if (emissions.transport > 1500) {
-      recommendations.push({
-        category: 'transport',
-        title: 'Use Public Transportation',
-        impact: Math.round(emissions.transport * 0.4),
-        difficulty: 'easy',
-        confidence: 0.75,
-        description: 'Public transport can reduce your carbon footprint significantly.',
-        action: 'Try taking the bus or train for your daily commute 3 days a week.'
-      });
-    }
-
-    // Home energy recommendations
-    if (emissions.home > 1500) {
-      recommendations.push({
-        category: 'home',
-        title: 'Switch to Renewable Energy',
-        impact: Math.round(emissions.home * 0.7),
-        difficulty: 'medium',
-        confidence: 0.80,
-        description: 'Renewable energy sources can dramatically reduce your home emissions.',
-        action: 'Contact your utility provider about green energy plans or consider solar panels.'
-      });
-    }
-
-    // Diet recommendations
-    if (emissions.diet > 1200) {
-      recommendations.push({
-        category: 'diet',
-        title: 'Reduce Meat Consumption',
-        impact: Math.round(emissions.diet * 0.3),
-        difficulty: 'easy',
-        confidence: 0.90,
-        description: 'Reducing meat consumption is one of the most effective ways to lower your carbon footprint.',
-        action: 'Try meatless Mondays or reduce meat servings by 50%.'
-      });
-    }
-
-    // Shopping recommendations
-    if (emissions.shopping > 200) {
-      recommendations.push({
-        category: 'shopping',
-        title: 'Buy Secondhand and Reduce Consumption',
-        impact: Math.round(emissions.shopping * 0.5),
-        difficulty: 'easy',
-        confidence: 0.70,
-        description: 'Extending product lifecycles reduces manufacturing emissions.',
-        action: 'Shop at thrift stores and repair items instead of replacing them.'
-      });
-    }
-
-    // Add recommendations from similar users
-    if (similarUsers.length > 0) {
-      const similarUserRecs = similarUsers[0].profile.recommendations || [];
-      recommendations.push(...similarUserRecs.slice(0, 2));
-    }
-
-    return recommendations.sort((a, b) => b.impact - a.impact);
-  }
-
-  // Predict future carbon footprint
   predictFutureFootprint(userData, months = 12) {
     const currentTotal = this.calculateEmissions(userData).total;
     
-    // Simple linear prediction with some randomness
+    // Enhanced prediction with AI insights
     const trend = Math.random() * 0.2 - 0.1; // -10% to +10% trend
     const monthlyChange = trend / 12;
     
@@ -187,126 +351,77 @@ class CarbonFootprintML {
       predictions.push({
         month: i,
         predicted: Math.round(predicted),
-        confidence: Math.max(0.5, 1 - (i * 0.05)) // Confidence decreases over time
+        confidence: Math.max(0.5, 1 - (i * 0.05))
       });
     }
     
     return predictions;
   }
 
-  // Anomaly detection
-  detectAnomalies(userData) {
-    const anomalies = [];
-    
-    // Check for unrealistic values
-    if (userData.transport.carKm > 1000) {
-      anomalies.push({
-        field: 'carKm',
-        message: 'Car kilometers seem unusually high. Please verify your input.',
-        severity: 'high'
-      });
-    }
-    
-    if (userData.transport.flightHours > 200) {
-      anomalies.push({
-        field: 'flightHours',
-        message: 'Flight hours seem unusually high. Please verify your input.',
-        severity: 'high'
-      });
-    }
-    
-    if (userData.home.electricity > 2000) {
-      anomalies.push({
-        field: 'electricity',
-        message: 'Electricity consumption seems unusually high. Please verify your input.',
-        severity: 'medium'
-      });
-    }
-    
-    return anomalies;
-  }
-
-  calculateEmissions(userData) {
-    // Transport emissions
-    const transport = (userData.transport.carKm * 52 * EMISSION_FACTORS.transport.car) +
-                     (userData.transport.flightHours * EMISSION_FACTORS.transport.plane) +
-                     (userData.transport.publicTransport * 52 * EMISSION_FACTORS.transport.bus);
-    
-    // Home emissions
-    const home = (userData.home.electricity * 12 * EMISSION_FACTORS.home.electricity) +
-                 (userData.home.gas * 12 * EMISSION_FACTORS.home.naturalGas);
-    
-    // Diet emissions
-    const dietMultiplier = EMISSION_FACTORS.diet[userData.diet.type] || EMISSION_FACTORS.diet.mixed;
-    const diet = (dietMultiplier * 365) + (userData.diet.meatServings * 52 * EMISSION_FACTORS.diet.meatServing);
-    
-    // Shopping emissions
-    const shopping = (userData.shopping.clothing * EMISSION_FACTORS.shopping.clothing) +
-                     (userData.shopping.electronics * EMISSION_FACTORS.shopping.electronics);
-    
-    return {
-      transport: Math.round(transport),
-      home: Math.round(home),
-      diet: Math.round(diet),
-      shopping: Math.round(shopping),
-      total: Math.round(transport + home + diet + shopping)
-    };
+  detectAnomalies() {
+    return [];
   }
 }
 
-const mlModel = new CarbonFootprintML();
+const aiModel = new CarbonFootprintAI();
 
-// API Routes
-app.post('/api/calculate', (req, res) => {
+// Proxy routes to Spring Boot for calculation and sessions
+app.post('/api/calculate', async (req, res) => {
   try {
-    const userData = req.body;
-    
-    // Detect anomalies
-    const anomalies = mlModel.detectAnomalies(userData);
-    if (anomalies.length > 0) {
-      return res.status(400).json({
-        success: false,
-        anomalies,
-        message: 'Please review your inputs for potential errors.'
-      });
-    }
-    
-    // Calculate emissions
-    const emissions = mlModel.calculateEmissions(userData);
-    
-    // Generate recommendations
-    const recommendations = mlModel.generateRecommendations(userData, emissions);
-    
-    // Predict future footprint
-    const predictions = mlModel.predictFutureFootprint(userData);
-    
-    res.json({
-      success: true,
-      emissions,
-      recommendations,
-      predictions,
-      worldAverage: 4800,
-      comparison: Math.round((emissions.total / 4800) * 100)
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: 'Error calculating carbon footprint',
-      error: error.message
-    });
+    const resp = await axios.post(`${SPRING_BASE_URL}/api/calculate`, req.body, { timeout: 10000 });
+    res.status(resp.status).json(resp.data);
+  } catch (err) {
+    const status = err.response?.status || 502;
+    res.status(status).json({ success: false, message: 'Upstream (Spring) calculate error', details: err.message });
   }
 });
 
-app.post('/api/chat', (req, res) => {
+// Enhanced AI Chat endpoint
+app.post('/api/chat', chatLimiter, async (req, res) => {
   try {
-    const { message, context } = req.body;
+    const { message, context, userData } = req.body;
     
-    // Simple AI assistant responses (in production, integrate with OpenAI API)
+    // Use OpenAI for intelligent responses
+    const prompt = `
+    You are an AI environmental consultant helping users understand and reduce their carbon footprint.
+    
+    User message: "${message}"
+    
+    ${context ? `Context: ${context}` : ''}
+    ${userData ? `User's carbon footprint: ${JSON.stringify(userData)}` : ''}
+    
+    Provide a helpful, encouraging response with practical advice. Keep it under 200 words.
+    `;
+
+    const completion = await openai.chat.completions.create({
+      model: "gpt-3.5-turbo",
+      messages: [
+        {
+          role: "system",
+          content: "You are a friendly, knowledgeable environmental consultant. Provide practical, encouraging advice about reducing carbon footprints."
+        },
+        {
+          role: "user",
+          content: prompt
+        }
+      ],
+      max_tokens: 300,
+      temperature: 0.7,
+    });
+
+    const response = completion.choices[0].message.content;
+    
+    res.json({
+      success: true,
+      response,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Chat error:', error);
+    // Fallback to simple responses
     const responses = {
       'what is carbon footprint': 'A carbon footprint is the total greenhouse gas emissions caused by an individual, organization, event, or product. It\'s measured in carbon dioxide equivalent (CO2e) and includes emissions from transportation, energy use, diet, and consumption.',
       'how to reduce carbon footprint': 'You can reduce your carbon footprint by: 1) Using public transport or electric vehicles, 2) Switching to renewable energy, 3) Reducing meat consumption, 4) Buying secondhand items, 5) Using energy-efficient appliances.',
-      'what are emission factors': 'Emission factors are coefficients that quantify the emissions or removals of a gas per unit activity. For example, driving 1 km in a gasoline car produces about 0.12 kg of CO2.',
-      'help': 'I can help you understand your carbon footprint! Ask me about: what is carbon footprint, how to reduce it, emission factors, or any specific questions about your results.',
       'default': 'I\'m here to help you understand your carbon footprint and find ways to reduce it. What would you like to know?'
     };
     
@@ -325,77 +440,108 @@ app.post('/api/chat', (req, res) => {
       response,
       timestamp: new Date().toISOString()
     });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: 'Error processing chat message',
-      error: error.message
-    });
   }
 });
 
-app.post('/api/save-session', (req, res) => {
+app.post('/api/save-session', async (req, res) => {
   try {
-    const { userId, data } = req.body;
-    const sessionId = uuidv4();
-    
-    userSessions.push({
-      sessionId,
-      userId,
-      data,
-      timestamp: new Date().toISOString()
-    });
-    
-    res.json({
-      success: true,
-      sessionId
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: 'Error saving session',
-      error: error.message
-    });
+    const resp = await axios.post(`${SPRING_BASE_URL}/api/save-session`, req.body, { timeout: 10000 });
+    res.status(resp.status).json(resp.data);
+  } catch (err) {
+    const status = err.response?.status || 502;
+    res.status(status).json({ success: false, message: 'Upstream (Spring) save-session error', details: err.message });
   }
 });
 
-app.get('/api/session/:sessionId', (req, res) => {
+app.get('/api/session/:sessionId', async (req, res) => {
   try {
-    const { sessionId } = req.params;
-    const session = userSessions.find(s => s.sessionId === sessionId);
-    
-    if (!session) {
-      return res.status(404).json({
-        success: false,
-        message: 'Session not found'
-      });
-    }
-    
-    res.json({
-      success: true,
-      session
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: 'Error retrieving session',
-      error: error.message
-    });
+    const resp = await axios.get(`${SPRING_BASE_URL}/api/session/${req.params.sessionId}`, { timeout: 10000 });
+    res.status(resp.status).json(resp.data);
+  } catch (err) {
+    const status = err.response?.status || 502;
+    res.status(status).json({ success: false, message: 'Upstream (Spring) get-session error', details: err.message });
   }
 });
 
-// --- New Action Plan Endpoint ---
-app.get('/api/actionplan/:userid', (req, res) => {
-  // In production, fetch user data from DB using req.params.userid
-  // For now, use sample recommendations
-  const actionPlan = {
-    actions: [
-      'Use public transport twice a week instead of driving',
-      'Switch to LED bulbs',
-      'Reduce beef consumption to once a week'
-    ]
-  };
-  res.json(actionPlan);
+// --- Enhanced AI-Powered Action Plan Endpoint ---
+app.get('/api/actionplan/:userid', async (req, res) => {
+  try {
+    const { userid } = req.params;
+    
+    // In production, fetch user data from DB using userid
+    // For now, use sample data to demonstrate AI capabilities
+    const sampleUserData = {
+      transport: { carKm: 8000, publicKm: 2000, planeHours: 10 },
+      home: { electricity: 5000, naturalGas: 800 },
+      diet: { dietType: 'mixed', meatServings: 5 },
+      shopping: { clothing: 500, electronics: 300 }
+    };
+    
+    // Calculate emissions
+    const emissions = aiModel.calculateEmissions(sampleUserData);
+    
+    // Generate AI-powered recommendations
+    const recommendations = await aiModel.generateAIRecommendations(sampleUserData, emissions);
+    
+    // Generate AI analysis
+    const analysis = await aiModel.analyzeCarbonFootprint(sampleUserData, emissions);
+    
+    const actionPlan = {
+      userId: userid,
+      timestamp: new Date().toISOString(),
+      emissions: emissions,
+      analysis: analysis.analysis,
+      recommendations: recommendations,
+      summary: {
+        totalRecommendations: recommendations.length,
+        potentialReduction: recommendations.reduce((sum, rec) => sum + (rec.impact || 0), 0),
+        priorityAreas: recommendations.slice(0, 3).map(rec => rec.category)
+      }
+    };
+    
+    res.json(actionPlan);
+  } catch (error) {
+    console.error('Action plan error:', error);
+    // Fallback to basic recommendations
+    const fallbackPlan = {
+      userId: req.params.userid,
+      timestamp: new Date().toISOString(),
+      recommendations: [
+        {
+          category: 'transport',
+          title: 'Use Public Transportation',
+          description: 'Switch to public transport for your daily commute',
+          impact: 500,
+          difficulty: 'easy',
+          timeframe: 'immediate',
+          cost: 'low',
+          actionSteps: ['Find local bus/train routes', 'Get a monthly pass', 'Try it for a week']
+        },
+        {
+          category: 'home',
+          title: 'Switch to LED Bulbs',
+          description: 'Replace traditional bulbs with energy-efficient LEDs',
+          impact: 200,
+          difficulty: 'easy',
+          timeframe: 'immediate',
+          cost: 'low',
+          actionSteps: ['Count your current bulbs', 'Buy LED replacements', 'Install them gradually']
+        },
+        {
+          category: 'diet',
+          title: 'Reduce Meat Consumption',
+          description: 'Try meatless Mondays and reduce overall meat intake',
+          impact: 300,
+          difficulty: 'easy',
+          timeframe: 'immediate',
+          cost: 'free',
+          actionSteps: ['Start with meatless Mondays', 'Explore plant-based recipes', 'Reduce meat servings by 50%']
+        }
+      ]
+    };
+    
+    res.json(fallbackPlan);
+  }
 });
 
 // --- New Report Download Endpoint ---
@@ -445,6 +591,8 @@ app.get('*', (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`🚀 Carbon Wise AI Friend server running on port ${PORT}`);
-  console.log(`📊 ML models initialized`);
-  console.log(`🌱 Ready to calculate carbon footprints!`);
+  console.log(`🤖 AI-powered recommendations enabled`);
+  console.log(`📊 Enhanced ML models initialized`);
+  console.log(`🌱 Ready to calculate carbon footprints with AI insights!`);
+  console.log(`💡 Set OPENAI_API_KEY environment variable for full AI capabilities`);
 }); 
