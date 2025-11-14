@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # 🌱 Carbon Wise AI Friend
 
 > **Carbon Footprint Calculator with AI Assistant & ML-Enhanced Recommendations**
@@ -261,3 +262,6 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ---
 
 **Made with ❤️ for a sustainable future**
+=======
+# carbon-wise-ai-friend
+>>>>>>> 0d45517ad09d732411c8b2fd697663951251ada2
